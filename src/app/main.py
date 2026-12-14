@@ -19,27 +19,39 @@ from pathlib import Path
 # Suppress torch warning
 warnings.filterwarnings('ignore', category=UserWarning, message='.*torch.classes.*')
 
-from langchain_community.document_loaders import UnstructuredPDFLoader
 from langchain_ollama import OllamaEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.vectorstores import Chroma
+from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate, PromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from langchain_ollama import ChatOllama
 from langchain_core.runnables import RunnablePassthrough
 from langchain_classic.retrievers.multi_query import MultiQueryRetriever
 from typing import List, Tuple, Dict, Any, Optional
+from src.config import (
+    APP_NAME,
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
+    EMBEDDING_MODEL,
+    LLM_MODEL,
+    OLLAMA_BASE_URL,
+    TOP_K_RESULTS,
+    VECTOR_DB_PATH,
+    project_path,
+)
 
 # Set protobuf environment variable to avoid error messages
 # This might cause some issues with latency but it's a tradeoff
 os.environ["PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION"] = "python"
 
 # Define persistent directory for ChromaDB
-PERSIST_DIRECTORY = os.path.join("data", "vectors")
+PERSIST_DIRECTORY = project_path(VECTOR_DB_PATH)
+OLLAMA_CLIENT = ollama.Client(host=OLLAMA_BASE_URL)
 
 # Streamlit page configuration
 st.set_page_config(
-    page_title="Ollama PDF RAG Streamlit UI",
+    page_title=APP_NAME,
     page_icon="🎈",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -99,15 +111,15 @@ def create_vector_db(file_upload) -> Chroma:
     with open(path, "wb") as f:
         f.write(file_upload.getvalue())
         logger.info(f"File saved to temporary path: {path}")
-        loader = UnstructuredPDFLoader(path)
-        data = loader.load()
-
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=7500, chunk_overlap=100)
+    data = load_pdf_pages(path, file_upload.name)
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
+    )
     chunks = text_splitter.split_documents(data)
     logger.info("Document split into chunks")
 
     # Updated embeddings configuration with persistent storage
-    embeddings = OllamaEmbeddings(model="nomic-embed-text")
+    embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL, base_url=OLLAMA_BASE_URL)
     vector_db = Chroma.from_documents(
         documents=chunks,
         embedding=embeddings,
@@ -127,6 +139,26 @@ def generate_pdf_id(file_upload) -> str:
     return f"pdf_{abs(hash(file_upload.name + timestamp))}"
 
 
+def load_pdf_pages(path: str, filename: str) -> List[Document]:
+    """Extract each PDF page separately so every chunk retains its exact page."""
+    documents = []
+    with pdfplumber.open(path) as pdf:
+        for page_number, page in enumerate(pdf.pages, start=1):
+            page_text = page.extract_text() or ""
+            if page_text.strip():
+                documents.append(
+                    Document(
+                        page_content=page_text,
+                        metadata={
+                            "source": filename,
+                            "pdf_name": filename,
+                            "page_number": page_number,
+                        },
+                    )
+                )
+    return documents
+
+
 def process_and_store_pdf(file_upload, pdf_id: str, is_sample: bool = False):
     """Process single PDF and store in session state."""
     logger.info(f"Processing PDF: {file_upload.name} with ID: {pdf_id}")
@@ -141,9 +173,10 @@ def process_and_store_pdf(file_upload, pdf_id: str, is_sample: bool = False):
         logger.info(f"File saved to temporary path: {path}")
 
     # Load and chunk
-    loader = UnstructuredPDFLoader(path)
-    data = loader.load()
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=7500, chunk_overlap=100)
+    data = load_pdf_pages(path, file_upload.name)
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP
+    )
     chunks = text_splitter.split_documents(data)
     logger.info(f"Document split into {len(chunks)} chunks")
 
@@ -153,14 +186,14 @@ def process_and_store_pdf(file_upload, pdf_id: str, is_sample: bool = False):
             "pdf_id": pdf_id,
             "pdf_name": file_upload.name,
             "chunk_index": i,
-            "source_file": file_upload.name
+            "source_file": file_upload.name,
         })
 
     # Create vector DB with unique collection
     collection_name = f"pdf_{abs(hash(file_upload.name + pdf_id))}"
     logger.info(f"Creating vector DB with collection name: {collection_name}")
 
-    embeddings = OllamaEmbeddings(model="nomic-embed-text")
+    embeddings = OllamaEmbeddings(model=EMBEDDING_MODEL, base_url=OLLAMA_BASE_URL)
     vector_db = Chroma.from_documents(
         documents=chunks,
         embedding=embeddings,
@@ -230,7 +263,7 @@ def process_question_multi_pdf(
     """Query across multiple PDFs with source attribution."""
     logger.info(f"Processing question across {len(pdfs_dict)} PDFs: {question}")
 
-    llm = ChatOllama(model=selected_model)
+    llm = ChatOllama(model=selected_model, base_url=OLLAMA_BASE_URL)
 
     # Query prompt
     QUERY_PROMPT = PromptTemplate(
@@ -249,7 +282,7 @@ def process_question_multi_pdf(
         vector_db = pdf_data["vector_db"]
 
         retriever = MultiQueryRetriever.from_llm(
-            vector_db.as_retriever(search_kwargs={"k": 3}),
+            vector_db.as_retriever(search_kwargs={"k": TOP_K_RESULTS}),
             llm,
             prompt=QUERY_PROMPT
         )
@@ -273,18 +306,21 @@ def process_question_multi_pdf(
     context_parts = []
     for doc in all_retrieved_docs[:10]:  # Top 10 chunks
         source = doc.metadata.get("pdf_name", "Unknown")
-        context_parts.append(f"[Source: {source}]\n{doc.page_content}\n")
+        page_number = doc.metadata.get("page_number", "unknown")
+        context_parts.append(
+            f"[Source: {source}, page {page_number}]\n{doc.page_content}\n"
+        )
 
     formatted_context = "\n---\n".join(context_parts)
 
     # RAG prompt with source awareness
     template = """Answer the question based ONLY on the following context from multiple PDF documents.
-    Each section is marked with its source document.
+    Each section includes its source filename and exact PDF page number.
 
     When answering:
-    1. Cite the source document name for each piece of information
-    2. If information comes from multiple sources, mention all relevant sources
-    3. If sources contradict, note the discrepancy and cite both
+    1. Cite every factual claim inline using the exact label [filename, page N]
+    2. Use only filenames and page numbers provided in the context labels
+    3. If sources contradict, note the discrepancy and cite each relevant page
 
     Context:
     {context}
@@ -309,10 +345,25 @@ def process_question_multi_pdf(
         {
             "pdf_name": doc.metadata.get("pdf_name"),
             "pdf_id": doc.metadata.get("pdf_id"),
-            "chunk_index": doc.metadata.get("chunk_index", 0)
+            "chunk_index": doc.metadata.get("chunk_index", 0),
+            "page_number": doc.metadata.get("page_number"),
         }
         for doc in all_retrieved_docs[:10]
     ]
+
+    # A compact, deterministic citation footer guarantees every response displays
+    # the source filename and exact page even if the model omits inline citations.
+    citations = sorted(
+        {
+            (source["pdf_name"], source["page_number"])
+            for source in source_details
+            if source.get("pdf_name") and source.get("page_number") is not None
+        }
+    )
+    if citations:
+        response += "\n\nSources: " + "; ".join(
+            f"{filename}, page {page_number}" for filename, page_number in citations
+        )
 
     return response, source_details
 
@@ -332,7 +383,7 @@ def process_question(question: str, vector_db: Chroma, selected_model: str) -> s
     logger.info(f"Processing question: {question} using model: {selected_model}")
     
     # Initialize LLM
-    llm = ChatOllama(model=selected_model)
+    llm = ChatOllama(model=selected_model, base_url=OLLAMA_BASE_URL)
     
     # Query prompt template
     QUERY_PROMPT = PromptTemplate(
@@ -347,7 +398,7 @@ def process_question(question: str, vector_db: Chroma, selected_model: str) -> s
 
     # Set up retriever
     retriever = MultiQueryRetriever.from_llm(
-        vector_db.as_retriever(), 
+        vector_db.as_retriever(search_kwargs={"k": TOP_K_RESULTS}),
         llm,
         prompt=QUERY_PROMPT
     )
@@ -425,10 +476,10 @@ def main() -> None:
     """
     Main function to run the Streamlit application.
     """
-    st.subheader("🧠 Ollama PDF RAG playground", divider="gray", anchor=False)
+    st.subheader(f"🧠 {APP_NAME} · PDF study assistant", divider="gray", anchor=False)
 
     # Get available models
-    models_info = ollama.list()
+    models_info = OLLAMA_CLIENT.list()
     available_models = extract_model_names(models_info)
 
     # Create layout
@@ -448,11 +499,18 @@ def main() -> None:
 
     # Model selection
     if available_models:
+        preferred_model = next(
+            (name for name in available_models if name == LLM_MODEL), available_models[0]
+        )
         selected_model = col2.selectbox(
             "Pick a model available locally on your system ↓",
             available_models,
+            index=available_models.index(preferred_model),
             key="model_select"
         )
+    else:
+        selected_model = LLM_MODEL
+        col2.warning("No local Ollama models found. Start Ollama and pull the configured model.")
 
     # PDF Management UI in Sidebar
     with st.sidebar:
@@ -615,12 +673,14 @@ def main() -> None:
                     sources_by_pdf = {}
                     for src in message["sources"]:
                         pdf_name = src.get("pdf_name", "Unknown")
-                        if pdf_name not in sources_by_pdf:
-                            sources_by_pdf[pdf_name] = 0
-                        sources_by_pdf[pdf_name] += 1
+                        page_number = src.get("page_number")
+                        pages = sources_by_pdf.setdefault(pdf_name, set())
+                        if page_number is not None:
+                            pages.add(page_number)
 
-                    for pdf_name, count in sources_by_pdf.items():
-                        st.markdown(f"- **{pdf_name}** ({count} chunks)")
+                    for pdf_name, pages in sources_by_pdf.items():
+                        page_list = ", ".join(str(page) for page in sorted(pages)) or "unknown"
+                        st.markdown(f"- **{pdf_name}** · page(s) {page_list}")
 
         # Chat input and processing
         if prompt := st.chat_input("Enter a prompt here...", key="chat_input"):
@@ -650,12 +710,14 @@ def main() -> None:
                                 sources_by_pdf = {}
                                 for src in sources:
                                     pdf_name = src.get("pdf_name", "Unknown")
-                                    if pdf_name not in sources_by_pdf:
-                                        sources_by_pdf[pdf_name] = 0
-                                    sources_by_pdf[pdf_name] += 1
+                                    page_number = src.get("page_number")
+                                    pages = sources_by_pdf.setdefault(pdf_name, set())
+                                    if page_number is not None:
+                                        pages.add(page_number)
 
-                                for pdf_name, count in sources_by_pdf.items():
-                                    st.markdown(f"- **{pdf_name}** ({count} chunks)")
+                                for pdf_name, pages in sources_by_pdf.items():
+                                    page_list = ", ".join(str(page) for page in sorted(pages)) or "unknown"
+                                    st.markdown(f"- **{pdf_name}** · page(s) {page_list}")
                         else:
                             st.warning("Please upload PDF files first.")
                             response = None

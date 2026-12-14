@@ -62,6 +62,19 @@ ollama_pdf_rag/
 
 ## 🚀 Getting Started
 
+### Lola local study assistant
+
+The Streamlit interface is branded as **Lola** and reads its settings from the root
+`.env` file. Copy `.env.example` to `.env`, then start it from the workspace root:
+
+```bash
+cp .env.example .env
+python run.py
+```
+
+Open http://localhost:8501. Streamlit is configured to bind to localhost and disable
+usage statistics. PDF answers include source filename and page citations.
+
 ### Prerequisites
 
 1. **Install Ollama**
