@@ -21,6 +21,7 @@ ENV/
 
 # Project specific
 data/vectors/
+chroma_db/
 data/*.db
 web-ui/data/*.db
 *.log
