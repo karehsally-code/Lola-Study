@@ -288,7 +288,7 @@ def process_question_multi_pdf(
         )
 
         try:
-            docs = retriever.get_relevant_documents(question)
+            docs = retriever.invoke(question)
             logger.info(f"Retrieved {len(docs)} documents from {pdf_data['name']}")
             # Ensure metadata
             for doc in docs:
