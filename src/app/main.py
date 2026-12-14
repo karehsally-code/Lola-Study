@@ -265,29 +265,17 @@ def process_question_multi_pdf(
 
     llm = ChatOllama(model=selected_model, base_url=OLLAMA_BASE_URL)
 
-    # Query prompt
-    QUERY_PROMPT = PromptTemplate(
-        input_variables=["question"],
-        template="""You are an AI language model assistant. Your task is to generate 2
-        different versions of the given user question to retrieve relevant documents from
-        a vector database. By generating multiple perspectives on the user question, your
-        goal is to help the user overcome some of the limitations of the distance-based
-        similarity search. Provide these alternative questions separated by newlines.
-        Original question: {question}"""
-    )
-
-    # Retrieve from ALL PDF collections
+    # Search each PDF directly. Multi-query retrieval runs an additional LLM
+    # request per PDF, which is unnecessarily slow for Lola's local 3B model.
     all_retrieved_docs = []
     for pdf_id, pdf_data in pdfs_dict.items():
         vector_db = pdf_data["vector_db"]
 
-        retriever = MultiQueryRetriever.from_llm(
-            vector_db.as_retriever(search_kwargs={"k": TOP_K_RESULTS}),
-            llm,
-            prompt=QUERY_PROMPT
-        )
-
         try:
+            logger.info(f"Searching {pdf_data['name']} for relevant chunks")
+            retriever = vector_db.as_retriever(
+                search_kwargs={"k": TOP_K_RESULTS}
+            )
             docs = retriever.invoke(question)
             logger.info(f"Retrieved {len(docs)} documents from {pdf_data['name']}")
             # Ensure metadata
@@ -301,6 +289,13 @@ def process_question_multi_pdf(
             logger.warning(f"Error retrieving from {pdf_data['name']}: {e}")
 
     logger.info(f"Total documents retrieved: {len(all_retrieved_docs)}")
+
+    if not all_retrieved_docs:
+        return (
+            "I couldn't find relevant passages in the loaded PDFs. Try rephrasing "
+            "the question or re-uploading the document.",
+            [],
+        )
 
     # Format context with source labels
     context_parts = []
@@ -337,6 +332,7 @@ def process_question_multi_pdf(
         | StrOutputParser()
     )
 
+    logger.info("Generating answer from retrieved PDF passages")
     response = chain.invoke(question)
     logger.info("Generated response with source attribution")
 
@@ -692,7 +688,7 @@ def main() -> None:
 
                 # Process and display assistant response
                 with message_container.chat_message("assistant", avatar="🤖"):
-                    with st.spinner(":green[processing...]"):
+                    with st.spinner(":green[searching PDFs and generating answer...]"):
                         if st.session_state.get("pdfs"):
                             response, sources = process_question_multi_pdf(
                                 prompt,
